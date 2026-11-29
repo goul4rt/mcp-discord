@@ -1895,11 +1895,13 @@ describe('planChannelRenames', () => {
     it('rejects, on the clock, slow patterns the structural guard lets through', () => {
         // Breaks if the time budget around the regex run is removed. Both patterns pass the
         // structural guard (bounded `{3}` nesting; bounded `{0,100}` in a row) and froze the
-        // process on one 20-char name. Names are sized so a regression fails in seconds
-        // (14 s and 2 s unguarded) instead of hanging the runner.
+        // process on one 20-char name. Names are sized so a regression fails in seconds instead
+        // of hanging the runner, and so the unguarded cost stays several times over the budget
+        // even after V8 compiles the regex to native code (the second pattern on 60 chars: ~2 s
+        // compiled, ~10 s interpreted; on 40 chars it dropped to ~150 ms and slipped under it).
         const slow: [string, string][] = [
             ['(((((a?){3}){3}){3}){3}){3}!', 'aaaa'],
-            ['.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}!', 'a'.repeat(40)],
+            ['.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}!', 'a'.repeat(60)],
         ];
         for (const [find, name] of slow) {
             const t = performance.now();
@@ -1911,10 +1913,10 @@ describe('planChannelRenames', () => {
     });
 
     it('shares one time budget across all channels (500 names cannot add up to seconds)', () => {
-        // Breaks if the budget is applied per name: this costs ~16 ms on one 20-char name
-        // (accepted) and ~5 s on 300 of them.
+        // Breaks if the budget is applied per name: one 20-char name costs 2-30 ms (accepted),
+        // 1200 of them cost ~2 s once the regex is compiled and more before that.
         const find = '.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}!';
-        const many = Array.from({ length: 300 }, (_, i) => ({ id: String(i), name: 'a'.repeat(20), parentId: null }));
+        const many = Array.from({ length: 1200 }, (_, i) => ({ id: String(i), name: 'a'.repeat(20), parentId: null }));
         expect(() => planChannelRenames(many.slice(0, 1), { find, replace: 'x', regex: true })).not.toThrow();
         const t = performance.now();
         expect(() => planChannelRenames(many, { find, replace: 'x', regex: true })).toThrow(/regex rejected: too slow/);
