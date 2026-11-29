@@ -10,6 +10,7 @@
  * Tools are grouped by category for readability but registered flat.
  */
 
+import { runInNewContext } from 'node:vm';
 import { z } from 'zod';
 import type { DiscordProvider } from '../providers/discord-provider.js';
 import { snowflakeId, embedSchema, permissionFlags } from './schemas.js';
@@ -186,14 +187,33 @@ function regexRejection(src: string): string | null {
     return null;
 }
 
-function buildMatcher(opts: ChannelRenameOptions): (name: string) => string {
+// The structural guard above is a fast pre-filter with a clear message, not the bound: bounded
+// repeats slip through it (`(((a?){3}){3}){3}!`, six `.{0,100}` in a row) and still freeze the
+// process. The bound is the clock: every name runs in ONE vm call with a timeout, which V8 honours
+// inside regex backtracking. One budget for the whole list, so 500 channels cannot add up.
+const REGEX_BUDGET_MS = 250;
+
+/** Applies the find/replace to every name. Regex mode is time-boxed as a whole. */
+function replaceInNames(names: string[], opts: ChannelRenameOptions): string[] {
     if (!opts.find) throw new Error('find must not be empty');
-    if (!opts.regex) return name => name.split(opts.find).join(opts.replace);
+    if (!opts.regex) return names.map(name => name.split(opts.find).join(opts.replace));
     if (opts.find.length > 100) throw new Error('regex rejected: longer than 100 characters');
     const rejection = regexRejection(opts.find);
     if (rejection) throw new Error(`regex rejected: ${rejection}`);
     const re = new RegExp(opts.find, 'gu');
-    return name => name.replace(re, opts.replace);
+    try {
+        const out: string[] = runInNewContext(
+            'names.map(name => name.replace(re, replace))',
+            { names, re, replace: opts.replace },
+            { timeout: REGEX_BUDGET_MS }
+        );
+        return [...out];
+    } catch (error) {
+        if ((error as { code?: string } | null)?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+            throw new Error(`regex rejected: too slow on these channel names (over ${REGEX_BUDGET_MS} ms)`);
+        }
+        throw error;
+    }
 }
 
 /**
@@ -205,13 +225,15 @@ export function planChannelRenames(
     channels: { id: string; name: string; parentId: string | null }[],
     opts: ChannelRenameOptions
 ): ChannelRename[] {
-    const rename = buildMatcher(opts);
+    const scoped = opts.categoryId ? channels.filter(c => c.parentId === opts.categoryId) : channels;
+    const newNames = replaceInNames(
+        scoped.map(c => c.name),
+        opts
+    );
     const out: ChannelRename[] = [];
-    for (const c of channels) {
-        if (opts.categoryId && c.parentId !== opts.categoryId) continue;
-        const newName = rename(c.name);
-        if (newName !== c.name) out.push({ id: c.id, oldName: c.name, newName });
-    }
+    scoped.forEach((c, i) => {
+        if (newNames[i] !== c.name) out.push({ id: c.id, oldName: c.name, newName: newNames[i] });
+    });
     return out;
 }
 

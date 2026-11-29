@@ -1891,6 +1891,35 @@ describe('planChannelRenames', () => {
         const out = planChannelRenames([{ id: '1', name: '📢・avisos', parentId: null }], { find: '\\u{1F4E2}', replace: '〢', regex: true });
         expect(out[0].newName).toBe('〢・avisos');
     });
+
+    it('rejects, on the clock, slow patterns the structural guard lets through', () => {
+        // Breaks if the time budget around the regex run is removed. Both patterns pass the
+        // structural guard (bounded `{3}` nesting; bounded `{0,100}` in a row) and froze the
+        // process on one 20-char name. Names are sized so a regression fails in seconds
+        // (14 s and 2 s unguarded) instead of hanging the runner.
+        const slow: [string, string][] = [
+            ['(((((a?){3}){3}){3}){3}){3}!', 'aaaa'],
+            ['.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}!', 'a'.repeat(40)],
+        ];
+        for (const [find, name] of slow) {
+            const t = performance.now();
+            expect(() => planChannelRenames([{ id: '1', name, parentId: null }], { find, replace: 'x', regex: true }), find).toThrow(
+                /regex rejected: too slow/
+            );
+            expect(performance.now() - t, find).toBeLessThan(1000);
+        }
+    });
+
+    it('shares one time budget across all channels (500 names cannot add up to seconds)', () => {
+        // Breaks if the budget is applied per name: this costs ~16 ms on one 20-char name
+        // (accepted) and ~5 s on 300 of them.
+        const find = '.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}.{0,100}!';
+        const many = Array.from({ length: 300 }, (_, i) => ({ id: String(i), name: 'a'.repeat(20), parentId: null }));
+        expect(() => planChannelRenames(many.slice(0, 1), { find, replace: 'x', regex: true })).not.toThrow();
+        const t = performance.now();
+        expect(() => planChannelRenames(many, { find, replace: 'x', regex: true })).toThrow(/regex rejected: too slow/);
+        expect(performance.now() - t).toBeLessThan(1000);
+    });
 });
 
 describe('replace_in_channel_names tool', () => {
